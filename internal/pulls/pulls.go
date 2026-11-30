@@ -83,8 +83,8 @@ var (
 // kritikaBot reports whether a comment author is the kritika app (kritikal-github[bot]).
 func kritikaBot(login string) bool { return strings.HasPrefix(login, "kritikal") }
 
-// parseKritika reads kritika's summary comment, which it edits in place on every re-review.
-func parseKritika(author, body, url string) *Kritika {
+// ParseKritika reads kritika's summary comment, which it edits in place on every re-review.
+func ParseKritika(author, body, url string) *Kritika {
 	if !kritikaBot(author) || !strings.Contains(body, "<!-- kritika:pr-") {
 		return nil
 	}
@@ -100,6 +100,9 @@ func parseKritika(author, body, url string) *Kritika {
 	}
 	return k
 }
+
+// IsKritikaBot reports whether a comment author is the kritika app (kritikal-github[bot]).
+func IsKritikaBot(login string) bool { return kritikaBot(login) }
 
 // Ready means GitHub would merge it now without any further condition.
 func (p PR) Ready() bool {
@@ -335,7 +338,7 @@ func convert(repo store.Repo, r gqlSettings, p gqlPR) PR {
 	}
 	for _, c := range p.Comments.Nodes {
 		if c != nil && c.Author != nil {
-			if k := parseKritika(c.Author.Login, c.Body, c.URL); k != nil {
+			if k := ParseKritika(c.Author.Login, c.Body, c.URL); k != nil {
 				pr.Kritika = k
 			}
 		}

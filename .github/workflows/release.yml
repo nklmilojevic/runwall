@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build release archives
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          version="$REF_NAME"
+          if [ "$EVENT_NAME" != "push" ]; then
+            version="dev"
+          fi
+          mkdir -p dist
+
+          build_bin() {
+            local name="$1" pkg="$2" goos="$3" goarch="$4"
+            local ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            local stage="dist/${name}_${version}_${goos}_${goarch}"
+            mkdir -p "$stage"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w -X main.version=${version}" \
+              -o "${stage}/${name}${ext}" "$pkg"
+            cp LICENSE README.md "$stage/"
+            if [ "$name" = "runwall-cli" ]; then
+              cp docs/cli.md "$stage/"
+            fi
+            if [ "$goos" = "windows" ]; then
+              (cd dist && zip -qr "${name}_${version}_${goos}_${goarch}.zip" "${name}_${version}_${goos}_${goarch}")
+            else
+              tar -C dist -czf "dist/${name}_${version}_${goos}_${goarch}.tar.gz" "${name}_${version}_${goos}_${goarch}"
+            fi
+            rm -rf "$stage"
+          }
+
+          for target in "darwin amd64" "darwin arm64" "linux amd64" "linux arm64" "windows amd64"; do
+            read -r goos goarch <<< "$target"
+            build_bin runwall-cli ./cmd/runwall-cli "$goos" "$goarch"
+          done
+
+          for target in "darwin amd64" "darwin arm64" "linux amd64" "linux arm64"; do
+            read -r goos goarch <<< "$target"
+            build_bin runwall ./cmd/runwall "$goos" "$goarch"
+          done
+
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+          ls -lh dist/
+      - name: Attest release archives
+        if: ${{ !github.event.repository.private && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz,dist/*.zip
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+          fi
