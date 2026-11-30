@@ -173,6 +173,18 @@ When Runwall stops, GitHub cannot send webhooks to it. GitHub does not send them
 - **Logs.** Runwall reads the logs from GitHub when you open them. GitHub makes a log available only when the job is complete. While a job operates, Runwall shows the steps and a link to the live log on GitHub.
 - **Costs.** The costs are estimates from the GitHub list prices. Runwall rounds the duration of each job up to the next minute. Then it multiplies the minutes by the price for the runner type. Standard runners on public repositories and self-hosted runners are free. Runwall does not subtract the minutes that your plan includes.
 
+## CLI (`runwall-cli`)
+
+`runwall-cli` is a standalone keyboard-driven TUI for GitHub pull requests and live GitHub Actions runs (inspired by [mrq](https://github.com/flou/mrq)). It authenticates with `gh auth token` automatically—no server or config file required.
+
+```sh
+nix run github:nklmilojevic/runwall#runwall-cli   # Run directly with Nix flakes.
+just cli-demo                                     # Try from a checkout with sample data.
+just cli                                          # Connect to GitHub using your gh CLI auth.
+```
+
+Prebuilt binaries are attached to each GitHub Release, and the Nix flake exposes `packages.runwall-cli`, `packages.runwall`, and `overlays.default`. See [docs/cli.md](docs/cli.md) for tabs, account scoping (`--account` / `[github].accounts`), configuration (`runwall-cli init-config`, `runwall-cli check`, `runwall-cli schema`), themes, notifications, and key bindings.
+
 ## Development
 
 The Nix flake has all the development tools: Go, gopls, golangci-lint, just, lefthook, oxfmt, zizmor, SQLite, the GitHub CLI, the 1Password CLI, cloudflared, kubectl and kustomize.

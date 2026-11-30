@@ -14,6 +14,18 @@ generate:
 build: generate
     go build -o bin/runwall ./cmd/runwall
 
+# Build bin/runwall-cli.
+build-cli:
+    go build -o bin/runwall-cli ./cmd/runwall-cli
+
+# Start runwall-cli in demo mode (no GitHub auth needed).
+cli-demo: build-cli
+    ./bin/runwall-cli --demo
+
+# Start runwall-cli against GitHub (uses gh auth token by default).
+cli: build-cli
+    ./bin/runwall-cli
+
 # Run the tests with the race detector.
 test: generate
     go test -race ./...

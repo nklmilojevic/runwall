@@ -214,17 +214,17 @@ func TestParseKritika(t *testing.T) {
 	body := "<!-- kritika:pr-3 -->\nConfidence Score: 3/5\n...\nConfidence Score: 4/5\n" +
 		"Last reviewed commit: [old](https://github.com/a/b/commit/" + strings.Repeat("9", 40) + ")\n" +
 		"Last reviewed commit: [new](https://ghe.example.com/a/b/commit/" + head + ")"
-	k := parseKritika("kritikal-github", body, "u")
+	k := ParseKritika("kritikal-github", body, "u")
 	if k == nil || k.Score != 4 || k.ReviewedSHA != head {
 		t.Fatalf("got %+v", k)
 	}
-	if parseKritika("someone", body, "u") != nil {
+	if ParseKritika("someone", body, "u") != nil {
 		t.Error("accepted a comment from another author")
 	}
-	if parseKritika("kritikal-github", "Confidence Score: 5/5", "u") != nil {
+	if ParseKritika("kritikal-github", "Confidence Score: 5/5", "u") != nil {
 		t.Error("accepted a kritika comment without the summary marker")
 	}
-	if parseKritika("kritikal-github", "<!-- kritika:pr-3 --> Reviewing…", "u") != nil {
+	if ParseKritika("kritikal-github", "<!-- kritika:pr-3 --> Reviewing…", "u") != nil {
 		t.Error("accepted a summary without a score")
 	}
 	pr := PR{HeadSHA: head, Kritika: &Kritika{Score: 5, ReviewedSHA: head}}
