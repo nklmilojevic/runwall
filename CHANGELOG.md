@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.0 - 2026-11-30
+
+This release adds `runwall-cli`, a terminal tool for GitHub pull requests and GitHub Actions runs. It also adds Nix packages and release archives.
+
+### New features
+
+- Add `runwall-cli`, a keyboard-driven terminal interface for GitHub pull requests and live GitHub Actions runs. It uses your `gh` login without extra configuration. You can see open pull requests, inspect checks and logs, merge pull requests, and re-run or cancel workflow runs.
+- Add Nix flake packages `runwall-cli` and `runwall`, with shell completions and an overlay. You can install both tools with Nix.
+- Add a release workflow that builds archives for `runwall-cli` and `runwall`. It publishes the archives with checksums on version tags, so you can download ready-made binaries.
+
+### Other changes
+
+- Update `modernc.org/sqlite` to v1.63.0.
+
 ## v0.2.0 - 2026-11-15
 
 This release lets an AI agent list and merge pull requests through MCP. It also updates the `templ` library.
