@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.3.1 - 2026-12-04
+
+This release makes the `/pulls` page more reliable and faster when you have many repositories.
+
+### Fixes
+
+- The `/pulls` page no longer fails or shows empty results when you list pull requests across many repositories. Runwall now skips repositories with no open pull requests and loads the busy repositories in parallel.
+- Runwall no longer keeps failed or partial pull request lists in the cache. A canceled or failed request does not stay for one minute.
+- If you reload `/pulls`, the page joins the fetch that is already in progress. The reload does not start the fetch again.
+- The GitHub client for each user now uses a 20-second timeout. A slow request no longer waits without a limit.
+
+### Other changes
+
+- Runwall updates the Go module dependencies `go-runewidth`, `go-sdk`, and `sqlite` to newer versions.
+
 ## v0.3.0 - 2026-11-30
 
 This release adds `runwall-cli`, a terminal tool for GitHub pull requests and GitHub Actions runs. It also adds Nix packages and release archives.
