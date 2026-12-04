@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -138,24 +140,177 @@ func TestListReadsReposAndKeepsPartialResults(t *testing.T) {
 
 func TestListSplitsLargeRepoSets(t *testing.T) {
 	var mu sync.Mutex
-	calls := 0
+	var countCalls, detailCalls int
+	var detailRepos []string
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
 		mu.Lock()
-		calls++
-		mu.Unlock()
-		io.WriteString(w, `{"data": {}}`)
+		defer mu.Unlock()
+		if strings.Contains(body.Query, "totalCount") {
+			countCalls++
+			data := map[string]any{}
+			for i := 0; ; i++ {
+				n, ok := body.Variables[fmt.Sprintf("n%d", i)].(string)
+				if !ok {
+					break
+				}
+				switch n {
+				case "busy":
+					data[fmt.Sprintf("r%d", i)] = map[string]any{"pullRequests": map[string]any{"totalCount": 30}}
+				case "active":
+					data[fmt.Sprintf("r%d", i)] = map[string]any{"pullRequests": map[string]any{"totalCount": 1}}
+				default:
+					data[fmt.Sprintf("r%d", i)] = map[string]any{"pullRequests": map[string]any{"totalCount": 0}}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+			return
+		}
+		detailCalls++
+		data := map[string]json.RawMessage{}
+		for i := 0; ; i++ {
+			n, ok := body.Variables[fmt.Sprintf("n%d", i)].(string)
+			if !ok {
+				break
+			}
+			detailRepos = append(detailRepos, n)
+			data[fmt.Sprintf("r%d", i)] = json.RawMessage(repoJSON)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
 	})
 	gh, g := client(t, mux)
-	repos := make([]store.Repo, reposPerQuery*2+1)
+	repos := make([]store.Repo, countReposPerQuery*2+1)
+	for i := range repos {
+		name := "empty-" + strconv.Itoa(i)
+		switch i {
+		case 3:
+			name = "active"
+		case countReposPerQuery + 7:
+			name = "busy"
+		}
+		repos[i] = store.Repo{ID: int64(i + 1), Owner: "acme", Name: name, FullName: "acme/" + name}
+	}
+	prs, err := g.List(context.Background(), gh, repos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countCalls != 3 {
+		t.Fatalf("countCalls = %d, want 3", countCalls)
+	}
+	// busy (30 PRs) + active (1 PR) > prsPerQuery (25), so each gets its own detail call.
+	if detailCalls != 2 || len(detailRepos) != 2 || len(prs) != 2 {
+		t.Fatalf("detailCalls=%d detailRepos=%v prs=%d", detailCalls, detailRepos, len(prs))
+	}
+}
+
+func TestListSplitsChunkOnServerError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		// Count repos in this chunk.
+		n := 0
+		hasBad := false
+		for ; ; n++ {
+			name, ok := body.Variables[fmt.Sprintf("n%d", n)].(string)
+			if !ok {
+				break
+			}
+			if name == "bad" {
+				hasBad = true
+			}
+		}
+		// Simulate GitHub GraphQL 502 when the bad repo is included.
+		if hasBad {
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			return
+		}
+		data := map[string]json.RawMessage{}
+		for i := range n {
+			data[fmt.Sprintf("r%d", i)] = json.RawMessage(repoJSON)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	})
+	gh, g := client(t, mux)
+	repos := []store.Repo{
+		{ID: 1, Owner: "acme", Name: "good1", FullName: "acme/good1"},
+		{ID: 2, Owner: "acme", Name: "bad", FullName: "acme/bad"},
+		{ID: 3, Owner: "acme", Name: "good2", FullName: "acme/good2"},
+	}
+	prs, err := g.List(context.Background(), gh, repos)
+	if err == nil {
+		t.Fatal("expected error for the failing repo")
+	}
+	if len(prs) != 2 {
+		t.Fatalf("got %d PRs, want 2 from the healthy repos", len(prs))
+	}
+}
+
+func TestListCountPrePassFallsBackOn502(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if strings.Contains(body.Query, "totalCount") {
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			return
+		}
+		data := map[string]json.RawMessage{}
+		for i := 0; ; i++ {
+			name, ok := body.Variables[fmt.Sprintf("n%d", i)].(string)
+			if !ok {
+				break
+			}
+			if name == "r0" {
+				data[fmt.Sprintf("r%d", i)] = json.RawMessage(repoJSON)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	})
+	gh, g := client(t, mux)
+	repos := make([]store.Repo, reposPerQuery+2)
+	for i := range repos {
+		name := fmt.Sprintf("r%d", i)
+		repos[i] = store.Repo{ID: int64(i + 1), Owner: "acme", Name: name, FullName: "acme/" + name}
+	}
+	prs, err := g.List(context.Background(), gh, repos)
+	if err != nil {
+		t.Fatalf("unexpected error after fallback: %v", err)
+	}
+	if len(prs) != 1 || prs[0].Repo != "acme/r0" {
+		t.Fatalf("prs = %+v", prs)
+	}
+}
+
+func TestListCanceledReturnsSingleContextError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("should not contact GitHub when context is already canceled")
+	})
+	gh, g := client(t, mux)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	repos := make([]store.Repo, reposPerQuery+2)
 	for i := range repos {
 		repos[i] = store.Repo{ID: int64(i + 1), Owner: "acme", Name: "r"}
 	}
-	if _, err := g.List(context.Background(), gh, repos); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 3 {
-		t.Fatalf("calls = %d, want 3", calls)
+	_, err := g.List(ctx, gh, repos)
+	if !errors.Is(err, context.Canceled) || err.Error() != context.Canceled.Error() {
+		t.Fatalf("err = %q, want single %q", err, context.Canceled)
 	}
 }
 

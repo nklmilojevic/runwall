@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -184,8 +186,18 @@ func GraphQLURL(apiURL string) string {
 	return apiURL + "/graphql"
 }
 
-// reposPerQuery keeps each GraphQL query well under GitHub's node limits.
-const reposPerQuery = 20
+// countReposPerQuery is how many repos are checked for open PR counts in one lightweight GraphQL call.
+const countReposPerQuery = 50
+
+// reposPerQuery caps how many repos are read in one full-detail GraphQL query.
+const reposPerQuery = 10
+
+// prsPerQuery caps estimated open PRs packed into a single full-detail GraphQL query,
+// so busy repositories run in their own parallel request instead of slowing down others.
+const prsPerQuery = 25
+
+// listConcurrency bounds concurrent GraphQL calls made by List.
+const listConcurrency = 6
 
 // prsPerRepo is how many open pull requests are read per repository, oldest first.
 const prsPerRepo = 50
@@ -356,23 +368,45 @@ func convert(repo store.Repo, r gqlSettings, p gqlPR) PR {
 // together with an error when some repos failed; ErrPermission is wrapped when GitHub
 // refused because the App lacks a permission.
 func (g GitHub) List(ctx context.Context, gh *github.Client, repos []store.Repo) ([]PR, error) {
-	var chunks [][]store.Repo
-	for i := 0; i < len(repos); i += reposPerQuery {
-		chunks = append(chunks, repos[i:min(i+reposPerQuery, len(repos))])
+	if len(repos) == 0 {
+		return nil, nil
 	}
 	var (
-		mu    sync.Mutex
-		out   []PR
-		errs  []error
-		perms bool
-		wg    sync.WaitGroup
-		sem   = make(chan struct{}, 4)
+		mu     sync.Mutex
+		out    []PR
+		errs   []error
+		perms  bool
+		chunks [][]store.Repo
+	)
+	if len(repos) > reposPerQuery {
+		active, cerrs, cperms := g.countOpenPRs(ctx, gh, repos)
+		errs = append(errs, cerrs...)
+		perms = perms || cperms
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		slices.SortStableFunc(active, func(a, b repoCount) int { return cmp.Compare(b.count, a.count) })
+		chunks = packChunks(active, reposPerQuery, prsPerQuery)
+	} else {
+		chunks = [][]store.Repo{repos}
+	}
+
+	var (
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, listConcurrency)
 	)
 	for _, chunk := range chunks {
 		wg.Go(func() {
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
-			prs, gerrs, err := g.listChunk(ctx, gh, chunk)
+			if ctx.Err() != nil {
+				return
+			}
+			prs, gerrs, err := g.listChunkWithSplit(ctx, gh, chunk)
 			mu.Lock()
 			defer mu.Unlock()
 			out = append(out, prs...)
@@ -386,11 +420,156 @@ func (g GitHub) List(ctx context.Context, gh *github.Client, repos []store.Repo)
 		})
 	}
 	wg.Wait()
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
 	err := errors.Join(errs...)
 	if perms {
 		err = fmt.Errorf("%w: %w", ErrPermission, err)
 	}
 	return out, err
+}
+
+type repoCount struct {
+	repo  store.Repo
+	count int
+}
+
+type gqlRepoCount struct {
+	PullRequests struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"pullRequests"`
+}
+
+// countOpenPRs runs a lightweight GraphQL pre-pass to find which repos currently have open PRs,
+// avoiding expensive mergeability/check/comment queries on empty repositories.
+func (g GitHub) countOpenPRs(ctx context.Context, gh *github.Client, repos []store.Repo) ([]repoCount, []error, bool) {
+	var chunks [][]store.Repo
+	for i := 0; i < len(repos); i += countReposPerQuery {
+		chunks = append(chunks, repos[i:min(i+countReposPerQuery, len(repos))])
+	}
+	var (
+		mu     sync.Mutex
+		active []repoCount
+		errs   []error
+		perms  bool
+		wg     sync.WaitGroup
+		sem    = make(chan struct{}, listConcurrency)
+	)
+	for _, chunk := range chunks {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			counts, gerrs, err := g.countChunk(ctx, gh, chunk)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if ctx.Err() == nil && isRetryableChunkError(err) {
+					// Fall back to Phase 2 (smaller chunks + split on error) instead of dropping the batch.
+					for _, r := range chunk {
+						active = append(active, repoCount{repo: r, count: 1})
+					}
+				} else {
+					errs = append(errs, err)
+				}
+			} else {
+				active = append(active, counts...)
+			}
+			if len(gerrs) > 0 {
+				perms = perms || forbidden(gerrs)
+				errs = append(errs, errors.New(errorsText(gerrs)))
+			}
+		})
+	}
+	wg.Wait()
+	return active, errs, perms
+}
+
+func (g GitHub) countChunk(ctx context.Context, gh *github.Client, repos []store.Repo) ([]repoCount, []gqlError, error) {
+	var q strings.Builder
+	q.WriteString("query(")
+	vars := map[string]any{}
+	for i, r := range repos {
+		if i > 0 {
+			q.WriteString(", ")
+		}
+		fmt.Fprintf(&q, "$o%d: String!, $n%d: String!", i, i)
+		vars[fmt.Sprintf("o%d", i)], vars[fmt.Sprintf("n%d", i)] = r.Owner, r.Name
+	}
+	q.WriteString(") {")
+	for i := range repos {
+		fmt.Fprintf(&q, "\n r%d: repository(owner: $o%d, name: $n%d) { pullRequests(states: OPEN) { totalCount } }", i, i, i)
+	}
+	q.WriteString("\n}")
+
+	data := map[string]*gqlRepoCount{}
+	gerrs, err := g.graphql(ctx, gh, q.String(), vars, &data)
+	if err != nil {
+		return nil, gerrs, err
+	}
+	var out []repoCount
+	for i, repo := range repos {
+		r := data["r"+strconv.Itoa(i)]
+		if r != nil && r.PullRequests.TotalCount > 0 {
+			out = append(out, repoCount{repo: repo, count: r.PullRequests.TotalCount})
+		}
+	}
+	return out, gerrs, nil
+}
+
+func packChunks(repos []repoCount, maxRepos, maxPRs int) [][]store.Repo {
+	var chunks [][]store.Repo
+	var cur []store.Repo
+	curPRs := 0
+	for _, r := range repos {
+		weight := min(r.count, prsPerRepo)
+		if len(cur) > 0 && (len(cur) >= maxRepos || curPRs+weight > maxPRs) {
+			chunks = append(chunks, cur)
+			cur = nil
+			curPRs = 0
+		}
+		cur = append(cur, r.repo)
+		curPRs += weight
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
+}
+
+func isRetryableChunkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	var ge *github.ErrorResponse
+	return errors.As(err, &ge) && ge.Response != nil && ge.Response.StatusCode >= 500
+}
+
+// listChunkWithSplit retries a failed multi-repo chunk by splitting it in half,
+// so a single slow repo timing out on GitHub GraphQL (502/504) doesn't lose the whole batch.
+func (g GitHub) listChunkWithSplit(ctx context.Context, gh *github.Client, chunk []store.Repo) ([]PR, []gqlError, error) {
+	prs, gerrs, err := g.listChunk(ctx, gh, chunk)
+	if err == nil || ctx.Err() != nil || len(chunk) <= 1 || !isRetryableChunkError(err) {
+		return prs, gerrs, err
+	}
+	mid := len(chunk) / 2
+	lprs, lgerrs, lerr := g.listChunkWithSplit(ctx, gh, chunk[:mid])
+	rprs, rgerrs, rerr := g.listChunkWithSplit(ctx, gh, chunk[mid:])
+	return append(lprs, rprs...), append(lgerrs, rgerrs...), errors.Join(lerr, rerr)
 }
 
 func (g GitHub) listChunk(ctx context.Context, gh *github.Client, repos []store.Repo) ([]PR, []gqlError, error) {

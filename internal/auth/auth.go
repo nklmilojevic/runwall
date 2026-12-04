@@ -313,7 +313,11 @@ func containsFold(list []string, v string) bool {
 
 func (a *Auth) client(token string) (*github.Client, error) {
 	base := a.cfg.APIURL + "/"
-	return github.NewClient(github.WithAuthToken(token), github.WithURLs(&base, nil))
+	opts := []github.ClientOptionsFunc{github.WithAuthToken(token), github.WithURLs(&base, nil)}
+	if a.http != nil {
+		opts = append(opts, github.WithHTTPClient(a.http))
+	}
+	return github.NewClient(opts...)
 }
 
 // syncAccess stores the repos the user can see across the App's installations, and returns how many.

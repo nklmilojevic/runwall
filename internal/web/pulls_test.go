@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-github/v93/github"
 
@@ -19,14 +21,16 @@ import (
 )
 
 type fakePulls struct {
-	mu     sync.Mutex
-	listed [][]string
-	prs    []pulls.PR
-	err    error
-	calls  []string
-	fail   map[int]error
-	detail pulls.Detail
-	detErr error
+	mu      sync.Mutex
+	listed  [][]string
+	prs     []pulls.PR
+	err     error
+	calls   []string
+	fail    map[int]error
+	detail  pulls.Detail
+	detErr  error
+	started chan struct{}
+	release chan struct{}
 }
 
 func (f *fakePulls) Detail(_ context.Context, _ *github.Client, repo store.Repo, number int) (pulls.Detail, error) {
@@ -38,12 +42,24 @@ func (f *fakePulls) Detail(_ context.Context, _ *github.Client, repo store.Repo,
 
 func (f *fakePulls) List(_ context.Context, _ *github.Client, repos []store.Repo) ([]pulls.PR, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	var names []string
 	for _, r := range repos {
 		names = append(names, r.FullName)
 	}
 	f.listed = append(f.listed, names)
+	started, release := f.started, f.release
+	f.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		<-release
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.prs, f.err
 }
 
@@ -177,6 +193,114 @@ func TestPullsPermissionNote(t *testing.T) {
 	_, body := get(t, e.srv.URL+"/pulls", user, nil)
 	if !strings.Contains(body, "lacks a permission") || !strings.Contains(body, "No open pull requests.") {
 		t.Errorf("page:\n%s", body)
+	}
+}
+
+func TestPullsDoesNotCacheErrors(t *testing.T) {
+	e, user, _ := newAuthed(t)
+	fp := withPulls(e, &fakePulls{err: errors.New("github 502")})
+
+	_, body := get(t, e.srv.URL+"/pulls", user, nil)
+	if !strings.Contains(body, "Couldn&#39;t read the pull requests") {
+		t.Fatalf("expected error note on first visit:\n%s", body)
+	}
+
+	// Next visit retries GitHub instead of returning the failed result from cache.
+	fp.mu.Lock()
+	fp.err = nil
+	fp.prs = []pulls.PR{{RepoID: 1, Repo: "acme/api", Owner: "acme", Number: 11, Title: "Recovered PR",
+		URL: "https://github.com/acme/api/pull/11", HeadSHA: "abcdef1234567", Mergeable: "MERGEABLE", State: "CLEAN", DefaultMethod: "squash"}}
+	fp.mu.Unlock()
+
+	_, body = get(t, e.srv.URL+"/pulls", user, nil)
+	if !strings.Contains(body, "Recovered PR") || strings.Contains(body, "Couldn&#39;t read") {
+		t.Fatalf("second visit served stale error:\n%s", body)
+	}
+	if len(fp.listed) != 2 {
+		t.Fatalf("listed %d times, want 2", len(fp.listed))
+	}
+}
+
+func TestPullsCanceledRequestDoesNotPoisonCacheAndJoinsInflight(t *testing.T) {
+	e, user, _ := newAuthed(t)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	fp := withPulls(e, &fakePulls{
+		started: started,
+		release: release,
+		prs: []pulls.PR{{RepoID: 1, Repo: "acme/api", Owner: "acme", Number: 12, Title: "Inflight PR",
+			URL: "https://github.com/acme/api/pull/12", HeadSHA: "abcdef1234567", Mergeable: "MERGEABLE", State: "CLEAN", DefaultMethod: "squash"}},
+	})
+
+	// Request 1 starts the fetch and disconnects before GitHub replies.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	req1, err := http.NewRequestWithContext(ctx1, http.MethodGet, e.srv.URL+"/pulls", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req1.AddCookie(user)
+	done1 := make(chan error, 1)
+	go func() {
+		resp, err := e.srv.Client().Do(req1)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done1 <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Pulls.List to start")
+	}
+	cancel1()
+	<-done1
+
+	// Request 2 arrives while the detached fetch is still running and joins it.
+	type res2 struct {
+		code int
+		body string
+		err  error
+	}
+	done2 := make(chan res2, 1)
+	go func() {
+		req2, err := http.NewRequest(http.MethodGet, e.srv.URL+"/pulls", nil)
+		if err != nil {
+			done2 <- res2{err: err}
+			return
+		}
+		req2.AddCookie(user)
+		resp, err := e.srv.Client().Do(req2)
+		if err != nil {
+			done2 <- res2{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		done2 <- res2{code: resp.StatusCode, body: string(b)}
+	}()
+
+	// Give Request 2 a brief moment to attach, then complete the GitHub fetch.
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+
+	r2 := <-done2
+	if r2.err != nil {
+		t.Fatal(r2.err)
+	}
+	if r2.code != http.StatusOK || !strings.Contains(r2.body, "Inflight PR") {
+		t.Fatalf("second request: status %d\n%s", r2.code, r2.body)
+	}
+
+	// Request 3 hits the freshly populated cache; GitHub was only contacted once.
+	code3, body3 := get(t, e.srv.URL+"/pulls", user, nil)
+	if code3 != http.StatusOK || !strings.Contains(body3, "Inflight PR") {
+		t.Fatalf("third request: status %d", code3)
+	}
+	fp.mu.Lock()
+	n := len(fp.listed)
+	fp.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("GitHub called %d times, want 1", n)
 	}
 }
 

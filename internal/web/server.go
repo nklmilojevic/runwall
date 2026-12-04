@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -251,6 +252,9 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, c templ.Componen
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Vary", "HX-Request, HX-Target")
 	if err := c.Render(r.Context(), w); err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
 		s.Log.Error("render", "path", r.URL.Path, "err", err)
 	}
 }
