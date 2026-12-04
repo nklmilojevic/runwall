@@ -31,12 +31,22 @@ type PullSource interface {
 // pullCacheTTL keeps filter changes from re-reading GitHub. Refresh and merges bypass it.
 const pullCacheTTL = time.Minute
 
+// pullFetchTimeout bounds a PR list fetch once detached from an individual browser request.
+const pullFetchTimeout = 45 * time.Second
+
 // maxBulk caps one merge request, so a single click can't run for many minutes.
 const maxBulk = 100
 
 type pullCache struct {
-	mu      sync.Mutex
-	entries map[int64]pullEntry
+	mu       sync.Mutex
+	gen      map[int64]uint64
+	entries  map[int64]pullEntry
+	inflight map[int64]*pullFlight
+}
+
+type pullFlight struct {
+	done  chan struct{}
+	entry pullEntry
 }
 
 type pullEntry struct {
@@ -52,6 +62,51 @@ func (c *pullCache) get(user int64, now time.Time) (pullEntry, bool) {
 	return e, ok && now.Sub(e.at) < pullCacheTTL
 }
 
+func (c *pullCache) getOrInflight(user int64, now time.Time, refresh bool) (pullEntry, bool, *pullFlight) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !refresh {
+		if e, ok := c.entries[user]; ok && now.Sub(e.at) < pullCacheTTL {
+			return e, true, nil
+		}
+	}
+	return pullEntry{}, false, c.inflight[user]
+}
+
+func (c *pullCache) startOrJoin(user int64, run func() pullEntry) *pullFlight {
+	c.mu.Lock()
+	if f, ok := c.inflight[user]; ok {
+		c.mu.Unlock()
+		return f
+	}
+	if c.inflight == nil {
+		c.inflight = map[int64]*pullFlight{}
+	}
+	startGen := c.gen[user]
+	f := &pullFlight{done: make(chan struct{})}
+	c.inflight[user] = f
+	c.mu.Unlock()
+
+	go func() {
+		e := run()
+		c.mu.Lock()
+		if c.inflight[user] == f {
+			delete(c.inflight, user)
+		}
+		// Never cache failed or partial results, so a transient error or disconnect can't stick.
+		if e.err == nil && c.gen[user] == startGen {
+			if c.entries == nil {
+				c.entries = map[int64]pullEntry{}
+			}
+			c.entries[user] = e
+		}
+		c.mu.Unlock()
+		f.entry = e
+		close(f.done)
+	}()
+	return f
+}
+
 func (c *pullCache) put(user int64, e pullEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -64,7 +119,12 @@ func (c *pullCache) put(user int64, e pullEntry) {
 func (c *pullCache) drop(user int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen == nil {
+		c.gen = map[int64]uint64{}
+	}
+	c.gen[user]++
 	delete(c.entries, user)
+	delete(c.inflight, user)
 }
 
 var errSignIn = errors.New("GitHub sign-in expired")
@@ -81,10 +141,19 @@ func (s *Server) viewerGitHub(ctx context.Context, v *auth.Viewer) (*github.Clie
 }
 
 // openPulls returns the open pull requests in the repos the viewer can push to.
+// Fetches are deduplicated per user and detached from an individual HTTP request's
+// cancellation so a browser reload joins the in-flight work instead of aborting it.
 func (s *Server) openPulls(ctx context.Context, v *auth.Viewer, refresh bool) (pullEntry, error) {
 	now := s.Now()
-	if e, ok := s.prCache.get(v.User.ID, now); ok && !refresh {
+	if e, ok, f := s.prCache.getOrInflight(v.User.ID, now, refresh); ok {
 		return e, nil
+	} else if f != nil {
+		select {
+		case <-f.done:
+			return f.entry, nil
+		case <-ctx.Done():
+			return pullEntry{}, ctx.Err()
+		}
 	}
 	repos, err := s.Store.VisibleRepos(ctx, v.Scope)
 	if err != nil {
@@ -97,21 +166,38 @@ func (s *Server) openPulls(ctx context.Context, v *auth.Viewer, refresh bool) (p
 		}
 	}
 	repos = slices.DeleteFunc(repos, func(r store.Repo) bool { return r.Archived || (!v.Demo && !writable[r.ID]) })
+	if len(repos) == 0 {
+		e := pullEntry{at: now}
+		s.prCache.put(v.User.ID, e)
+		return e, nil
+	}
 
 	gh, err := s.viewerGitHub(ctx, v)
 	if err != nil {
+		if ctx.Err() != nil {
+			return pullEntry{}, ctx.Err()
+		}
 		return pullEntry{}, errSignIn
 	}
-	prs, lerr := s.Pulls.List(ctx, gh, repos)
-	if lerr != nil {
-		s.Log.Warn("list pull requests", "login", v.User.Login, "err", lerr)
-	}
-	slices.SortFunc(prs, func(a, b pulls.PR) int {
-		return cmp.Or(cmp.Compare(a.Repo, b.Repo), cmp.Compare(a.Number, b.Number))
+	workBase := context.WithoutCancel(ctx)
+	f := s.prCache.startOrJoin(v.User.ID, func() pullEntry {
+		work, cancel := context.WithTimeout(workBase, pullFetchTimeout)
+		defer cancel()
+		prs, lerr := s.Pulls.List(work, gh, repos)
+		if lerr != nil {
+			s.Log.Warn("list pull requests", "login", v.User.Login, "err", lerr)
+		}
+		slices.SortFunc(prs, func(a, b pulls.PR) int {
+			return cmp.Or(cmp.Compare(a.Repo, b.Repo), cmp.Compare(a.Number, b.Number))
+		})
+		return pullEntry{at: s.Now(), prs: prs, err: lerr}
 	})
-	e := pullEntry{at: now, prs: prs, err: lerr}
-	s.prCache.put(v.User.ID, e)
-	return e, nil
+	select {
+	case <-f.done:
+		return f.entry, nil
+	case <-ctx.Done():
+		return pullEntry{}, ctx.Err()
+	}
 }
 
 type pullFilter struct {
@@ -175,6 +261,9 @@ func (s *Server) pullRequests(w http.ResponseWriter, r *http.Request, v *auth.Vi
 		return
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return
+		}
 		s.fail(w, err)
 		return
 	}
@@ -199,6 +288,9 @@ func (s *Server) pullRequests(w http.ResponseWriter, r *http.Request, v *auth.Vi
 		heads = append(heads, store.Head{RepoID: p.RepoID, SHA: p.HeadSHA})
 	}
 	if pv.Runs, err = s.Store.HeadRuns(ctx, heads); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return
+		}
 		s.fail(w, err)
 		return
 	}
@@ -301,6 +393,9 @@ func (s *Server) mergePulls(w http.ResponseWriter, r *http.Request, v *auth.View
 	if len(byRepo) > 0 {
 		var err error
 		if gh, err = s.viewerGitHub(ctx, v); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			w.Header().Set("HX-Redirect", "/login?next="+url.QueryEscape("/pulls"))
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -408,6 +503,9 @@ func (s *Server) pullDetail(w http.ResponseWriter, r *http.Request, v *auth.View
 	ctx := r.Context()
 	gh, err := s.viewerGitHub(ctx, v)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		login := "/login?next=" + url.QueryEscape(r.URL.Path)
 		if isHTMX(r) {
 			w.Header().Set("HX-Redirect", login)
@@ -418,6 +516,9 @@ func (s *Server) pullDetail(w http.ResponseWriter, r *http.Request, v *auth.View
 		return
 	}
 	d, err := s.Pulls.Detail(ctx, gh, repo, number)
+	if err != nil && (errors.Is(err, context.Canceled) || ctx.Err() != nil) {
+		return
+	}
 	pv := pullDetailView{shell: s.shell(r, v, "pulls", repo.FullName+"#"+strconv.Itoa(number)), D: d, CanAct: v.CanAct(ctx, repo.ID)}
 	switch {
 	case errors.Is(err, pulls.ErrNotFound):
@@ -433,6 +534,9 @@ func (s *Server) pullDetail(w http.ResponseWriter, r *http.Request, v *auth.View
 		pv.Note = pullNote(err)
 	}
 	if pv.Runs, err = s.headRuns(ctx, v, repo.ID, d.HeadSHA); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return
+		}
 		s.fail(w, err)
 		return
 	}
@@ -452,6 +556,9 @@ func (s *Server) pullRunsFragment(w http.ResponseWriter, r *http.Request, v *aut
 	}
 	runs, err := s.headRuns(r.Context(), v, repo.ID, sha)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
 		s.fail(w, err)
 		return
 	}
