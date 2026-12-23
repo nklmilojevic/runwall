@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/a-h/templ"
-	"github.com/google/go-github/v93/github"
+	"github.com/google/go-github/v94/github"
 
 	"github.com/nklmilojevic/runwall/internal/auth"
 	"github.com/nklmilojevic/runwall/internal/cost"
